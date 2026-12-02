@@ -30,7 +30,7 @@ until the same capability lands as a native Touchless MCP tool.
    device the voice app asks for (ChatGPT asks for the speaker). Shizuku must be running (it is,
    for Touchless) and the app must be approved once in Shizuku's permission dialog.
 2. **Fail fast.** Without the Shizuku server or permission, `start` ends at once with
-   `reason=shizuku_not_running` or `shizuku_permission_denied`; nothing else is tried.
+   `reason=shizuku_server_down` or `shizuku_permission_denied`; nothing else is tried.
 3. `stop` releases the link (restoring the previous active device) and unbinds the user service.
 
 The bridge runs as a foreground service while the link is held (a silent notification with a
@@ -77,7 +77,7 @@ Every command ends with one `RESULT` line, written to logcat and to
 ```
 RESULT action=start ok=true method=virtual_voice_call device=AA:BB:CC:DD:EE:FF name="Galaxy Watch Ultra" audio_connected=true sco_on=true comm_device=bluetooth_sco audio_mode=0 steps="set_active:true,virtual_call:true" previous_active=none service_pid=21212 max_hold_ms=1200000 elapsed_ms=2812
 RESULT action=start ok=false reason=sco_dropped_by_peer device=AA:BB:CC:DD:EE:FF name="Galaxy Watch Ultra" steps="set_active:true,virtual_call:true,dropped_after_ms:48,virtual_call_retry:true,dropped_again_after_ms:51"
-RESULT action=start ok=false reason=shizuku_not_running
+RESULT action=start ok=false reason=shizuku_server_down
 RESULT action=stop ok=true method=virtual_voice_call device=AA:BB:CC:DD:EE:FF audio_connected=false restored_active=none:true sco_on=false held_ms=81234
 RESULT action=ended ok=true reason=sco_closed_by_peer method=virtual_voice_call device=AA:BB:CC:DD:EE:FF held_ms=120
 RESULT action=status ok=true active=false shizuku_binder=true shizuku_bound=false sco_on=false comm_device=earpiece audio_mode=0
@@ -88,7 +88,7 @@ logcat -d -s GptWatchBridge:I | tail -n 20
 cat /sdcard/Android/data/com.stastyle.gptwatchbridge/files/last_result.txt
 ```
 
-Failure reasons: `shizuku_not_running`, `shizuku_permission_denied`, `shizuku_bind_timeout`,
+Failure reasons: `shizuku_server_down`, `shizuku_permission_denied`, `shizuku_bind_timeout`,
 `bluetooth_off`, `no_headset_profile`, `no_connected_hfp_device`, `device_not_hfp_connected`,
 `set_active_device_refused`, `sco_timeout`, `sco_dropped_by_peer`, `permission_denied`,
 `foreground_refused`, `busy`. End reasons: `sco_closed_by_peer`, `sco_closed`, `hfp_disconnected`,

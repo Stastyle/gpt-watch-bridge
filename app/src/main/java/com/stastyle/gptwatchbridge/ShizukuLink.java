@@ -28,7 +28,7 @@ final class ShizukuLink {
     static final long BIND_WAIT_MS = 15_000;
 
     /** Why the privileged path is not usable; null when it is. */
-    static final String UNAVAILABLE = "shizuku_not_running";
+    static final String UNAVAILABLE = "shizuku_server_down";
     static final String DENIED = "shizuku_permission_denied";
     static final String BIND_TIMEOUT = "shizuku_bind_timeout";
     static final String DIED = "shizuku_service_died";

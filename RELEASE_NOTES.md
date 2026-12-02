@@ -2,6 +2,17 @@
 
 Version rule: `v1.xx.yy`, `xx` = pull-request number, `yy` = commit number within that pull request.
 
+## v1.01.07
+- Failure reason for a missing Shizuku server is now `shizuku_server_down` (was
+  `shizuku_not_running`), in the RESULT line, logcat and the failure notification.
+- Failure notification reads "ChatGPT מהשעון: החיבור לשעון נכשל" with the reason as text, so Galaxy
+  Wearable mirrors the failure to the watch.
+- Verified on the phone (v1.01.06): `am start … start --ez open_chatgpt false` held SCO to the
+  watch for 147 s with no shell session alive (dumpsys: SCO applied, SCO_STATE_ACTIVE_EXTERNAL,
+  active communication device = watch), `stop` released it. The communication-mode hold made no
+  difference (control run with `comm_mode 0` also held); the earlier instant drops ended when the
+  watch re-established its HFP connection.
+
 ## v1.01.06
 - `start` is now the whole sequence: link up and confirmed, then KEYCODE_ASSIST (ChatGPT voice) is
   injected by the privileged process itself, so the automation needs no fixed wait. New optional

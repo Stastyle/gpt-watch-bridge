@@ -6,7 +6,7 @@
     <string name="notif_connecting">Opening voice link to %1$s</string>
     <string name="notif_active">Watch audio active: %1$s</string>
     <string name="notif_active_text">Method: %1$s. Voice apps now use the watch microphone and speaker.</string>
-    <string name="notif_failed">Watch audio link failed</string>
+    <string name="notif_failed">ChatGPT from the watch: connection to the watch failed</string>
     <string name="notif_stopped">Watch audio link closed</string>
     <string name="notif_status">Bridge status</string>
     <string name="action_stop">Stop</string>
