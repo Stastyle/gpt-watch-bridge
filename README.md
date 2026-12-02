@@ -20,18 +20,31 @@ until the same capability lands as a native Touchless MCP tool.
 
 ## How it works
 
-1. `BluetoothAdapter.getProfileProxy(HEADSET)` → `BluetoothHeadset.startVoiceRecognition(device)`.
-   The Bluetooth stack opens SCO to the headset itself. AudioService sees that as an *external*
-   SCO link (`SCO_STATE_ACTIVE_EXTERNAL`), and its `preferredCommunicationDevice()` then returns the
-   SCO device ahead of whatever device the voice app asks for (ChatGPT asks for the speaker).
-2. If the headset refuses voice recognition or SCO does not come up within the timeout, the bridge
-   falls back to `AudioManager.setCommunicationDevice(<SCO device>)`, then to the legacy
-   `AudioManager.startBluetoothSco()`. These keep the bridge service alive as the requesting client
-   and may be overridden by the app that owns the audio mode; the result line says which method won.
-3. `stop` calls `stopVoiceRecognition(device)` (and undoes any fallback), closing the link.
+1. **Privileged path (Shizuku).** A watch such as the Galaxy Watch Ultra only takes SCO once it is
+   the *active* HFP device, and `BluetoothHeadset.setActiveDevice` needs `BLUETOOTH_PRIVILEGED`,
+   which no normal app can hold. So `BridgeService` binds a Shizuku *user service*
+   (`BridgeLinkService`): a process Shizuku starts under the shell identity (uid 2000, which holds
+   that permission) and keeps alive while the binding lasts. In it, `HfpLink` makes the headset the
+   active device, opens SCO (`startScoUsingVirtualVoiceCall`, else `connectAudio`) and holds it.
+   AudioService sees an *external* SCO link and routes communication audio to it ahead of the
+   device the voice app asks for (ChatGPT asks for the speaker). Shizuku must be running (it is,
+   for Touchless) and the app must be approved once in Shizuku's permission dialog.
+2. **In-app fallback.** Without Shizuku, `BluetoothHeadset.startVoiceRecognition(device)`, then
+   `AudioManager.setCommunicationDevice(<SCO device>)`, then the legacy
+   `AudioManager.startBluetoothSco()`. Headsets that are not the active device refuse these; the
+   result line's `attempts` field says what was tried.
+3. `stop` releases the link (restoring the previous active device) and unbinds the user service.
 
 The bridge runs as a foreground service while the link is active (a silent notification with a
 **Stop** action). It stops itself when the headset closes SCO or disconnects.
+
+For diagnostics from a shell there is also `ShellMain`, the same logic as a command-line helper:
+
+```sh
+CP=$(pm path com.stastyle.gptwatchbridge | head -1 | cut -d: -f2)
+CLASSPATH=$CP app_process /system/bin com.stastyle.gptwatchbridge.ShellMain start 24:24:B7:E9:DD:81 4000 &   # holds the link
+CLASSPATH=$CP app_process /system/bin com.stastyle.gptwatchbridge.ShellMain stop
+```
 
 ## Driving it from Touchless (Shizuku)
 
@@ -57,6 +70,7 @@ Every command ends with one `RESULT` line, written to logcat and to
 `/sdcard/Android/data/com.stastyle.gptwatchbridge/files/last_result.txt`:
 
 ```
+RESULT action=start ok=true method=shizuku/connect_audio device=AA:BB:CC:DD:EE:FF name="Galaxy Watch Ultra" audio_connected=true sco_on=true comm_device=bluetooth_sco audio_mode=0 steps="set_active:true,virtual_call:true,connect_audio:true" elapsed_ms=2812
 RESULT action=start ok=true method=voice_recognition device=AA:BB:CC:DD:EE:FF name="Galaxy Watch Ultra" audio_connected=true sco_on=true comm_device=bluetooth_sco audio_mode=0 elapsed_ms=812
 RESULT action=start ok=false device=AA:BB:CC:DD:EE:FF attempts=voice_recognition:refused,set_communication_device:timeout,start_bluetooth_sco:timeout reason=sco_timeout
 RESULT action=stop ok=true method=voice_recognition device=AA:BB:CC:DD:EE:FF audio_connected=false sco_on=false
@@ -69,7 +83,23 @@ cat /sdcard/Android/data/com.stastyle.gptwatchbridge/files/last_result.txt
 ```
 
 Failure reasons: `bluetooth_off`, `no_headset_profile`, `no_connected_hfp_device`,
-`device_not_hfp_connected`, `sco_timeout`, `permission_denied`, `foreground_refused`.
+`device_not_hfp_connected`, `sco_timeout`, `sco_dropped_by_peer`, `permission_denied`, `foreground_refused`. The
+`attempts` field lists the privileged attempt first, e.g. `shizuku:not_running`,
+`shizuku:permission_denied` or `shizuku:sco_timeout(set_active:true,virtual_call:true,connect_audio:false)`.
+
+### Shizuku must be running
+
+The Shizuku app is installed on the phone, but Touchless does not start its server. Either enable
+**Start on boot (wireless debugging)** in the Shizuku app, or start it from a shell:
+
+```sh
+APK=$(pm path moe.shizuku.privileged.api | head -1 | cut -d: -f2)
+cp $(dirname $APK)/lib/arm64/libshizuku.so /data/local/tmp/shizuku_starter && chmod 755 /data/local/tmp/shizuku_starter
+/data/local/tmp/shizuku_starter --apk=$APK
+```
+
+The first `start` shows Shizuku's "Allow GPT Watch Bridge to access Shizuku?" dialog; choose
+**Allow all the time** once.
 
 ### Permissions without a dialog
 

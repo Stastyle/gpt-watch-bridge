@@ -30,6 +30,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Opens (and closes) the HFP voice link (SCO) between the phone and a connected headset, so that
@@ -64,9 +66,13 @@ public class BridgeService extends Service {
     private static final String RESULT_FILE = "last_result.txt";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private AudioManager audio;
     private NotificationManager notifications;
     private BluetoothAdapter adapter;
+    private ShizukuLink shizuku;         // privileged path (Shizuku user service)
+    private boolean privileged;          // the active link is held by the user service
+    private Runnable watchdog;           // polls the user service while the link is held
 
     private BluetoothHeadset headset;    // profile proxy while bound
     private BluetoothDevice device;      // the headset we opened SCO to
@@ -126,6 +132,7 @@ public class BridgeService extends Service {
         notifications = getSystemService(NotificationManager.class);
         BluetoothManager bm = getSystemService(BluetoothManager.class);
         adapter = bm == null ? null : bm.getAdapter();
+        shizuku = new ShizukuLink(this);
         NotificationChannel ch = new NotificationChannel(CHANNEL_ID, getString(R.string.channel_name),
                 NotificationManager.IMPORTANCE_LOW);
         ch.setDescription(getString(R.string.channel_description));
@@ -181,6 +188,9 @@ public class BridgeService extends Service {
     @Override
     public void onDestroy() {
         cancelPending();
+        stopWatchdog();
+        shizuku.unbind();
+        worker.shutdownNow();
         if (receiverRegistered) {
             unregisterReceiver(receiver);
             receiverRegistered = false;
@@ -210,6 +220,111 @@ public class BridgeService extends Service {
         }
         final long t0 = SystemClock.elapsedRealtime();
         attempts.clear();
+        // Privileged path first: a Shizuku user service (shell identity) makes the headset the
+        // active HFP device and holds SCO. Falls back to the in-app methods when Shizuku is not
+        // running, the permission is refused, or the service cannot open the link.
+        shizuku.whenBinderReady(reason -> {
+            if (reason != null) {
+                attempts.add("shizuku:" + reason);
+                startInApp(req, t0);
+                return;
+            }
+            shizuku.ensurePermission(denied -> {
+                if (denied != null) {
+                    attempts.add("shizuku:" + denied);
+                    startInApp(req, t0);
+                    return;
+                }
+                updateForeground(getString(R.string.notif_shizuku_binding), null, false);
+                shizuku.bind(link -> privilegedStart(link, req, t0), failed -> {
+                    attempts.add("shizuku:" + failed);
+                    startInApp(req, t0);
+                }, () -> {
+                    if (privileged && active) endSession(ShizukuLink.DIED);
+                });
+            }, () -> updateForeground(getString(R.string.notif_shizuku_permission),
+                    getString(R.string.notif_shizuku_permission_text), false));
+        });
+    }
+
+    /** start() in the user service; runs the blocking binder call off the main thread. */
+    private void privilegedStart(IBridgeLink link, BridgeRequest req, long t0) {
+        worker.execute(() -> {
+            String s;
+            try {
+                s = link.start(req.address, req.timeoutMs);
+            } catch (Exception e) {
+                s = ResultLine.of("start", false).put("reason", "binder:" + e.getClass().getSimpleName()).toString();
+            }
+            final ResultLine r = ResultLine.parse(s);
+            handler.post(() -> {
+                if (!r.ok()) {
+                    attempts.add("shizuku:" + r.get("reason")
+                            + (r.get("steps") != null ? "(" + r.get("steps") + ")" : ""));
+                    shizuku.unbind();
+                    startInApp(req, t0);
+                    return;
+                }
+                String addr = r.get("device");
+                device = addr == null ? null : adapter.getRemoteDevice(addr);
+                method = "shizuku/" + r.get("method");
+                privileged = true;
+                active = true;
+                AudioDeviceInfo comm = audio.getCommunicationDevice();
+                finishCommand(ResultLine.of("start", true)
+                        .put("method", method)
+                        .put("device", addr)
+                        .put("name", r.get("name"))
+                        .put("audio_connected", true)
+                        .put("sco_on", audio.isBluetoothScoOn())
+                        .put("comm_device", comm == null ? null : deviceTypeName(comm.getType()))
+                        .put("audio_mode", audio.getMode())
+                        .put("steps", r.get("steps"))
+                        .put("previous_active", r.get("previous_active"))
+                        .put("service_pid", r.get("pid"))
+                        .put("attempts", attempts.isEmpty() ? null : String.join(",", attempts))
+                        .put("elapsed_ms", SystemClock.elapsedRealtime() - t0), true);
+                updateForeground(getString(R.string.notif_active, r.get("name")),
+                        getString(R.string.notif_active_text, method), true);
+                startWatchdog();
+            });
+        });
+    }
+
+    /** Polls the user service once a second; ends the session when it reports the link gone. */
+    private void startWatchdog() {
+        stopWatchdog();
+        watchdog = new Runnable() {
+            @Override
+            public void run() {
+                if (watchdog != this) return;
+                IBridgeLink link = shizuku.link();
+                boolean held;
+                try {
+                    held = link != null && link.isHeld();
+                } catch (Exception e) {
+                    held = false;
+                }
+                if (!held) {
+                    watchdog = null;
+                    endSession("sco_closed");
+                } else {
+                    handler.postDelayed(this, 1000);
+                }
+            }
+        };
+        handler.postDelayed(watchdog, 1000);
+    }
+
+    private void stopWatchdog() {
+        if (watchdog != null) {
+            handler.removeCallbacks(watchdog);
+            watchdog = null;
+        }
+    }
+
+    /** The unprivileged, in-app methods (work only for headsets that accept voice recognition). */
+    private void startInApp(BridgeRequest req, long t0) {
         withHeadset("start", () -> {
             List<BluetoothDevice> connected = headset.getConnectedDevices();
             BluetoothDevice target = req.address != null
@@ -299,6 +414,39 @@ public class BridgeService extends Service {
     @SuppressWarnings("deprecation")
     private void doStop(BridgeRequest req) {
         final long t0 = SystemClock.elapsedRealtime();
+        if (privileged && shizuku.isBound()) {
+            stopWatchdog();
+            final IBridgeLink link = shizuku.link();
+            final String usedMethod = method;
+            worker.execute(() -> {
+                String s;
+                try {
+                    s = link.stop(req.address);
+                } catch (Exception e) {
+                    s = ResultLine.of("stop", false).put("reason", "binder:" + e.getClass().getSimpleName()).toString();
+                }
+                final ResultLine r = ResultLine.parse(s);
+                handler.post(() -> {
+                    shizuku.unbind();
+                    active = false;
+                    privileged = false;
+                    method = null;
+                    device = null;
+                    finishCommand(ResultLine.of("stop", r.ok())
+                            .put("method", usedMethod)
+                            .put("device", r.get("device"))
+                            .put("name", r.get("name"))
+                            .put("audio_connected", r.get("audio_connected"))
+                            .put("restored_active", r.get("restored_active"))
+                            .put("reason", r.get("reason"))
+                            .put("sco_on", audio.isBluetoothScoOn())
+                            .put("elapsed_ms", SystemClock.elapsedRealtime() - t0), false);
+                    notifications.notify(NOTIF_RESULT, notification(getString(R.string.notif_stopped),
+                            r.get("name"), false, false));
+                });
+            });
+            return;
+        }
         withHeadset("stop", () -> {
             List<BluetoothDevice> connected = headset.getConnectedDevices();
             List<BluetoothDevice> targets = new ArrayList<>();
@@ -347,6 +495,9 @@ public class BridgeService extends Service {
             ResultLine r = ResultLine.of("status", true)
                     .put("active", active)
                     .put("method", method)
+                    .put("privileged", privileged)
+                    .put("shizuku_binder", ShizukuLink.binderReady())
+                    .put("shizuku_bound", shizuku.isBound())
                     .put("device", device == null ? null : device.getAddress())
                     .put("hfp_devices", describe(connected))
                     .put("sco_on", audio.isBluetoothScoOn())
@@ -425,9 +576,14 @@ public class BridgeService extends Service {
     private void endSession(String why) {
         Log.i(TAG, "EVENT " + why + " device=" + (device == null ? "null" : device.getAddress()));
         cancelPending();
+        stopWatchdog();
+        shizuku.unbind();
         notifications.notify(NOTIF_RESULT, notification(getString(R.string.notif_stopped), why, false, false));
         if (METHOD_COMM_DEVICE.equals(method)) audio.clearCommunicationDevice();
+        report(this, ResultLine.of("ended", true).put("reason", why).put("method", method)
+                .put("device", device == null ? null : device.getAddress()));
         active = false;
+        privileged = false;
         method = null;
         device = null;
         closeProxy();
@@ -441,6 +597,7 @@ public class BridgeService extends Service {
         report(this, r);
         notifications.notify(NOTIF_RESULT, notification(getString(R.string.notif_failed), reason, false, false));
         if (!active) {
+            shizuku.unbind();
             method = null;
             device = null;
             closeProxy();

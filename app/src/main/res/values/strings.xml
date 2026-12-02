@@ -11,5 +11,8 @@
     <string name="notif_status">Bridge status</string>
     <string name="action_stop">Stop</string>
     <string name="toast_usage">GPT Watch Bridge: start it from Touchless with action start, stop or status.</string>
+    <string name="notif_shizuku_permission">Approve GPT Watch Bridge in the Shizuku dialog</string>
+    <string name="notif_shizuku_permission_text">Needed once: the watch can only be made the active headset with Shizuku (shell) rights.</string>
+    <string name="notif_shizuku_binding">Starting the privileged link service</string>
     <string name="toast_permission_denied">GPT Watch Bridge needs the Nearby devices (Bluetooth) permission.</string>
 </resources>

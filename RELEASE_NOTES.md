@@ -2,6 +2,29 @@
 
 Version rule: `v1.xx.yy`, `xx` = pull-request number, `yy` = commit number within that pull request.
 
+## v1.01.04
+- Privileged path without any Touchless change: `start` now binds a **Shizuku user service**
+  (`BridgeLinkService`), a process Shizuku runs under the shell identity (uid 2000, which holds
+  `BLUETOOTH_PRIVILEGED`) for as long as `BridgeService` stays bound. It hosts the proven
+  `setActiveDevice` + SCO sequence (now in `HfpLink`, shared with the command-line `ShellMain`) and
+  holds the link; `stop` releases it and unbinds. The `am start` trigger is unchanged. One-time
+  cost: approving GPT Watch Bridge in the Shizuku permission dialog.
+- Falls back to the in-app methods when Shizuku is not running or the permission is refused; the
+  `attempts` field of the RESULT line says why (`shizuku:not_running`, `shizuku:permission_denied`,
+  `shizuku:sco_timeout(...)`).
+- `status` reports `privileged`, `shizuku_binder` and `shizuku_bound`; an `ended` line is written
+  when the headset closes the link.
+- `ResultLine.parse` (with tests) reads RESULT lines back across the binder.
+- `start` confirms the SCO link survives 1.5 s before reporting success, retries the sequence once
+  if the headset closed it, and otherwise fails with `sco_dropped_by_peer` (the `steps` field shows
+  `dropped_after_ms`). Verified on the phone: the full chain (am start, Shizuku permission, user
+  service as uid 2000, active device, SCO connected) works; the Galaxy Watch Ultra closed SCO
+  ~100 ms after connecting during the night test, which is a watch-side state to investigate.
+- Requirement: the Shizuku server must be running (Touchless has its own privileged process and
+  does not start it). From a shell: copy `lib/arm64/libshizuku.so` of the Shizuku APK to
+  `/data/local/tmp/shizuku_starter`, `chmod 755`, run it with `--apk=<Shizuku base.apk>`; or enable
+  "Start on boot (wireless debugging)" in the Shizuku app.
+
 ## v1.01.03
 - Privileged `start`: when the virtual-call SCO does not stay up, the active device is re-asserted
   before the `connectAudio()` fallback. Evidence from the Galaxy Watch Ultra: the virtual call

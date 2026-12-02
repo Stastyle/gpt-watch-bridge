@@ -25,6 +25,14 @@ final class ShellContext extends ContextWrapper {
     }
 
     /**
+     * Wraps a context that already belongs to a shell-identity process (the one Shizuku hands to a
+     * user service) so that Bluetooth sees com.android.shell / uid 2000 as the caller.
+     */
+    static ShellContext wrap(Context base) {
+        return base instanceof ShellContext ? (ShellContext) base : new ShellContext(base);
+    }
+
+    /**
      * Prepares the fake ActivityThread and takes its system context. Call after
      * Looper.prepareMainLooper(). The ActivityThread's AppBindData and ConfigurationController are
      * filled first; otherwise some OEM builds (Samsung's CompatSandbox) hit a null Configuration
