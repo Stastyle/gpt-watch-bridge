@@ -2,6 +2,19 @@
 
 Version rule: `v1.xx.yy`, `xx` = pull-request number, `yy` = commit number within that pull request.
 
+## v1.01.02
+- Added a privileged shell entry point (`ShellMain`, run via `app_process` under Shizuku) that, as
+  the shell identity, makes the watch the active HFP device (`setActiveDevice`) and opens SCO to it
+  (`startScoUsingVirtualVoiceCall`, else `connectAudio`), with a `ShellContext` that boots a system
+  context off-process (fills `AppBindData` + `ConfigurationController`, registers the
+  `BluetoothServiceManager`) so the Bluetooth adapter is reachable outside an app.
+- `start` holds the link and restores the previous active device on exit; `stop` ends the holder.
+- Finding on the test phone (Galaxy Z Fold, SDK 37): the mechanism works only from a live privileged
+  shell. SCO drops when the helper process exits, and the operation needs `BLUETOOTH_PRIVILEGED`,
+  which a normal app cannot hold, so the unprivileged `am start` path cannot deliver it. The
+  capability belongs in a persistent privileged host (a native Touchless tool). See the PR for the
+  full evidence.
+
 ## v1.01.01
 - First version. `BridgeActivity` (transparent, started with `am start`) and `BridgeService`
   (foreground, type connectedDevice) open the HFP voice link (SCO) to a connected headset with
