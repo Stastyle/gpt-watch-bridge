@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="channel_name">גשר שמע לשעון</string>
+    <string name="channel_description">מצב קישור השמע (SCO) בין הטלפון לשעון.</string>
+    <string name="notif_connecting">פותח קישור שמע אל %1$s</string>
+    <string name="notif_active">ChatGPT מהשעון פעיל</string>
+    <string name="notif_active_text">%1$s. אפליקציות קול משתמשות עכשיו במיקרופון וברמקול של השעון.</string>
+    <string name="notif_failed">קישור השמע לשעון נכשל</string>
+    <string name="notif_stopped">קישור השמע לשעון נסגר</string>
+    <string name="notif_status">מצב הגשר</string>
+    <string name="notif_shizuku_permission">אשר את GPT Watch Bridge בדיאלוג של Shizuku</string>
+    <string name="notif_shizuku_permission_text">נדרש פעם אחת: רק עם הרשאות Shizuku (shell) אפשר להפוך את השעון לאוזניה הפעילה.</string>
+    <string name="notif_shizuku_binding">מפעיל את שירות הקישור המורשה</string>
+    <string name="action_stop">עצור</string>
+</resources>

@@ -28,41 +28,35 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Opens (and closes) the HFP voice link (SCO) between the phone and a connected headset, so that
- * a voice assistant started afterwards (ChatGPT via KEYCODE_ASSIST) uses the headset's microphone
+ * Foreground service that owns the voice link (HFP SCO) between the phone and the watch, so that
+ * a voice assistant started afterwards (ChatGPT via KEYCODE_ASSIST) uses the watch's microphone
  * and speaker.
  *
- * <p>Primary method: {@link BluetoothHeadset#startVoiceRecognition(BluetoothDevice)}. The Bluetooth
- * stack opens SCO itself, AudioService sees it as started "externally" (SCO_STATE_ACTIVE_EXTERNAL)
- * and routes communication audio to the headset ahead of the app's own device request.
+ * <p>The privileged work happens in a Shizuku user service ({@link BridgeLinkService}, shell
+ * identity): make the watch the active HFP device and open SCO. That process lives, and the link
+ * holds, for as long as this service stays bound to it. {@code stop}, the headset closing SCO or
+ * disconnecting, a lost ACL link, or the maximum hold time end the session: the link is released,
+ * the previous active device restored, the user service unbound and this service stopped.
  *
- * <p>Fallbacks, tried in order when that is refused or times out:
- * {@link AudioManager#setCommunicationDevice(AudioDeviceInfo)} with the headset's SCO device, then the
- * legacy {@link AudioManager#startBluetoothSco()}. Both keep this foreground service alive as the
- * requesting client; they may be overridden by an app that is the audio-mode owner.
- *
- * <p>Every command ends with one {@code RESULT ...} line (see {@link ResultLine}) in logcat and in
- * files/last_result.txt, plus a notification.
+ * <p>Without Shizuku (server not running, permission missing) {@code start} fails fast. Every
+ * command ends with one {@code RESULT ...} line ({@link ResultLine}) in logcat and in
+ * files/last_result.txt, plus a notification; every session transition is logged.
  */
 public class BridgeService extends Service {
 
     public static final String TAG = "GptWatchBridge";
 
-    static final String METHOD_VOICE_RECOGNITION = "voice_recognition";
-    static final String METHOD_COMM_DEVICE = "set_communication_device";
-    static final String METHOD_LEGACY_SCO = "start_bluetooth_sco";
+    /** Safety net: the link is released by itself after this long, whatever happens. */
+    static final long MAX_HOLD_MS = 20 * 60 * 1000L;
+    private static final long WATCHDOG_MS = 1000;
 
     private static final String CHANNEL_ID = "bridge";
     private static final int NOTIF_FOREGROUND = 1;
     private static final int NOTIF_RESULT = 2;
-    private static final long POLL_MS = 150;
-    private static final long STOP_WAIT_MS = 1500;
     private static final String RESULT_FILE = "last_result.txt";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -70,16 +64,15 @@ public class BridgeService extends Service {
     private AudioManager audio;
     private NotificationManager notifications;
     private BluetoothAdapter adapter;
-    private ShizukuLink shizuku;         // privileged path (Shizuku user service)
-    private boolean privileged;          // the active link is held by the user service
-    private Runnable watchdog;           // polls the user service while the link is held
+    private ShizukuLink shizuku;
 
-    private BluetoothHeadset headset;    // profile proxy while bound
-    private BluetoothDevice device;      // the headset we opened SCO to
-    private String method;               // how SCO was opened
-    private boolean active;              // SCO opened by us and not stopped yet
-    private final List<String> attempts = new ArrayList<>();
-    private Runnable pending;            // current poll loop; replaced on every new command
+    private BluetoothDevice device;      // the watch whose link is held
+    private String method;               // how SCO was opened (from the user service)
+    private boolean active;              // link held and not stopped yet
+    private boolean busy;                // a start/stop is in progress
+    private long startedAt;
+    private Runnable watchdog;
+    private Runnable maxHold;
     private boolean receiverRegistered;
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
@@ -88,13 +81,19 @@ public class BridgeService extends Service {
         public void onReceive(Context c, Intent i) {
             String action = i.getAction();
             BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+            String addr = d == null ? "null" : d.getAddress();
+            if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)) {
+                Log.i(TAG, "EVENT acl_disconnected device=" + addr);
+                if (active && device != null && device.getAddress().equals(addr)) endSession("acl_lost");
+                return;
+            }
             int state = i.getIntExtra(BluetoothProfile.EXTRA_STATE, -1);
             int prev = i.getIntExtra(BluetoothProfile.EXTRA_PREVIOUS_STATE, -1);
             boolean audioEvent = BluetoothHeadset.ACTION_AUDIO_STATE_CHANGED.equals(action);
             Log.i(TAG, "EVENT " + (audioEvent ? "audio_state=" + audioStateName(state) + " prev=" + audioStateName(prev)
                     : "connection_state=" + connectionStateName(state) + " prev=" + connectionStateName(prev))
-                    + " device=" + (d == null ? "null" : d.getAddress()));
-            if (!active || device == null || d == null || !device.getAddress().equals(d.getAddress())) return;
+                    + " device=" + addr);
+            if (!active || device == null || !device.getAddress().equals(addr)) return;
             if (audioEvent && state == BluetoothHeadset.STATE_AUDIO_DISCONNECTED) {
                 endSession("sco_closed_by_peer");
             } else if (!audioEvent && state == BluetoothProfile.STATE_DISCONNECTED) {
@@ -102,26 +101,6 @@ public class BridgeService extends Service {
             }
         }
     };
-
-    private final BluetoothProfile.ServiceListener proxyListener = new BluetoothProfile.ServiceListener() {
-        @Override
-        public void onServiceConnected(int profile, BluetoothProfile proxy) {
-            if (profile != BluetoothProfile.HEADSET) return;
-            headset = (BluetoothHeadset) proxy;
-            Log.i(TAG, "headset profile proxy connected");
-            Runnable r = onProxy;
-            onProxy = null;
-            if (r != null) handler.post(r);
-        }
-
-        @Override
-        public void onServiceDisconnected(int profile) {
-            if (profile != BluetoothProfile.HEADSET) return;
-            Log.i(TAG, "headset profile proxy disconnected");
-            headset = null;
-        }
-    };
-    private Runnable onProxy;
 
     // ---------------------------------------------------------------- lifecycle
 
@@ -140,6 +119,7 @@ public class BridgeService extends Service {
         IntentFilter f = new IntentFilter();
         f.addAction(BluetoothHeadset.ACTION_AUDIO_STATE_CHANGED);
         f.addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED);
+        f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, f, Context.RECEIVER_EXPORTED);
         } else {
@@ -172,30 +152,32 @@ public class BridgeService extends Service {
             return START_NOT_STICKY;
         }
         Log.i(TAG, "command action=" + req.actionName() + " address=" + req.address + " timeout_ms=" + req.timeoutMs);
-        cancelPending();
         if (adapter == null || !adapter.isEnabled()) {
             fail(req.actionName(), "bluetooth_off", null);
+            return START_NOT_STICKY;
+        }
+        if (busy) {
+            report(this, ResultLine.of(req.actionName(), false).put("reason", "busy"));
             return START_NOT_STICKY;
         }
         switch (req.action) {
             case START: doStart(req); break;
             case STOP: doStop(req); break;
-            default: doStatus(req); break;
+            default: doStatus(); break;
         }
         return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        cancelPending();
-        stopWatchdog();
+        Log.i(TAG, "service destroyed (active=" + active + ")");
+        stopTimers();
         shizuku.unbind();
         worker.shutdownNow();
         if (receiverRegistered) {
             unregisterReceiver(receiver);
             receiverRegistered = false;
         }
-        closeProxy();
         super.onDestroy();
     }
 
@@ -204,50 +186,40 @@ public class BridgeService extends Service {
         return null;
     }
 
-    // ---------------------------------------------------------------- commands
+    // ---------------------------------------------------------------- start
 
     private void doStart(BridgeRequest req) {
         if (active && device != null) {
-            boolean up = isScoUp();
-            finishCommand(ResultLine.of("start", up)
+            finishCommand(ResultLine.of("start", true)
                     .put("note", "already_active")
                     .put("method", method)
                     .put("device", device.getAddress())
                     .put("name", nameOf(device))
-                    .put("audio_connected", up)
-                    .put("sco_on", audio.isBluetoothScoOn()), true);
+                    .put("held_ms", SystemClock.elapsedRealtime() - startedAt), true);
             return;
         }
         final long t0 = SystemClock.elapsedRealtime();
-        attempts.clear();
-        // Privileged path first: a Shizuku user service (shell identity) makes the headset the
-        // active HFP device and holds SCO. Falls back to the in-app methods when Shizuku is not
-        // running, the permission is refused, or the service cannot open the link.
+        busy = true;
         shizuku.whenBinderReady(reason -> {
             if (reason != null) {
-                attempts.add("shizuku:" + reason);
-                startInApp(req, t0);
+                startFailed(reason, null, t0);
                 return;
             }
             shizuku.ensurePermission(denied -> {
                 if (denied != null) {
-                    attempts.add("shizuku:" + denied);
-                    startInApp(req, t0);
+                    startFailed(denied, null, t0);
                     return;
                 }
                 updateForeground(getString(R.string.notif_shizuku_binding), null, false);
-                shizuku.bind(link -> privilegedStart(link, req, t0), failed -> {
-                    attempts.add("shizuku:" + failed);
-                    startInApp(req, t0);
-                }, () -> {
-                    if (privileged && active) endSession(ShizukuLink.DIED);
-                });
+                shizuku.bind(link -> privilegedStart(link, req, t0),
+                        failed -> startFailed(failed, null, t0),
+                        () -> { if (active) endSession(ShizukuLink.DIED); });
             }, () -> updateForeground(getString(R.string.notif_shizuku_permission),
                     getString(R.string.notif_shizuku_permission_text), false));
         });
     }
 
-    /** start() in the user service; runs the blocking binder call off the main thread. */
+    /** start() in the user service; the blocking binder call runs off the main thread. */
     private void privilegedStart(IBridgeLink link, BridgeRequest req, long t0) {
         worker.execute(() -> {
             String s;
@@ -259,17 +231,16 @@ public class BridgeService extends Service {
             final ResultLine r = ResultLine.parse(s);
             handler.post(() -> {
                 if (!r.ok()) {
-                    attempts.add("shizuku:" + r.get("reason")
-                            + (r.get("steps") != null ? "(" + r.get("steps") + ")" : ""));
-                    shizuku.unbind();
-                    startInApp(req, t0);
+                    startFailed(r.get("reason"), r, t0);
                     return;
                 }
                 String addr = r.get("device");
                 device = addr == null ? null : adapter.getRemoteDevice(addr);
-                method = "shizuku/" + r.get("method");
-                privileged = true;
+                method = r.get("method");
                 active = true;
+                busy = false;
+                startedAt = SystemClock.elapsedRealtime();
+                Log.i(TAG, "session started device=" + addr + " method=" + method);
                 AudioDeviceInfo comm = audio.getCommunicationDevice();
                 finishCommand(ResultLine.of("start", true)
                         .put("method", method)
@@ -282,18 +253,160 @@ public class BridgeService extends Service {
                         .put("steps", r.get("steps"))
                         .put("previous_active", r.get("previous_active"))
                         .put("service_pid", r.get("pid"))
-                        .put("attempts", attempts.isEmpty() ? null : String.join(",", attempts))
+                        .put("max_hold_ms", MAX_HOLD_MS)
                         .put("elapsed_ms", SystemClock.elapsedRealtime() - t0), true);
                 updateForeground(getString(R.string.notif_active, r.get("name")),
                         getString(R.string.notif_active_text, method), true);
-                startWatchdog();
+                startTimers();
             });
         });
     }
 
-    /** Polls the user service once a second; ends the session when it reports the link gone. */
-    private void startWatchdog() {
-        stopWatchdog();
+    private void startFailed(String reason, ResultLine detail, long t0) {
+        busy = false;
+        shizuku.unbind();
+        ResultLine r = ResultLine.of("start", false).put("reason", reason);
+        if (detail != null) {
+            r.put("device", detail.get("device")).put("name", detail.get("name"))
+                    .put("steps", detail.get("steps")).put("error", detail.get("error"));
+        }
+        r.put("elapsed_ms", SystemClock.elapsedRealtime() - t0);
+        fail("start", reason, r);
+    }
+
+    // ---------------------------------------------------------------- stop
+
+    private void doStop(BridgeRequest req) {
+        final long t0 = SystemClock.elapsedRealtime();
+        if (!active || !shizuku.isBound()) {
+            finishCommand(ResultLine.of("stop", true).put("note", "not_active")
+                    .put("sco_on", audio.isBluetoothScoOn()), false);
+            return;
+        }
+        busy = true;
+        stopTimers();
+        final IBridgeLink link = shizuku.link();
+        final String usedMethod = method;
+        final long heldMs = SystemClock.elapsedRealtime() - startedAt;
+        worker.execute(() -> {
+            String s;
+            try {
+                s = link.stop(req.address);
+            } catch (Exception e) {
+                s = ResultLine.of("stop", false).put("reason", "binder:" + e.getClass().getSimpleName()).toString();
+            }
+            final ResultLine r = ResultLine.parse(s);
+            handler.post(() -> {
+                shizuku.unbind();
+                clearSession();
+                Log.i(TAG, "session stopped by command");
+                finishCommand(ResultLine.of("stop", r.ok())
+                        .put("method", usedMethod)
+                        .put("device", r.get("device"))
+                        .put("name", r.get("name"))
+                        .put("audio_connected", r.get("audio_connected"))
+                        .put("restored_active", r.get("restored_active"))
+                        .put("reason", r.get("reason"))
+                        .put("sco_on", audio.isBluetoothScoOn())
+                        .put("held_ms", heldMs)
+                        .put("elapsed_ms", SystemClock.elapsedRealtime() - t0), false);
+                notifications.notify(NOTIF_RESULT, notification(getString(R.string.notif_stopped), r.get("name"), false, false));
+            });
+        });
+    }
+
+    /** Ends an active session from inside (headset gone, ACL lost, user service died, max hold). */
+    private void endSession(String why) {
+        Log.i(TAG, "session ending reason=" + why + " device=" + (device == null ? "null" : device.getAddress()));
+        stopTimers();
+        final IBridgeLink link = shizuku.isBound() ? shizuku.link() : null;
+        final String usedMethod = method;
+        final String addr = device == null ? null : device.getAddress();
+        final long heldMs = SystemClock.elapsedRealtime() - startedAt;
+        clearSession();
+        busy = true;
+        Runnable done = () -> {
+            shizuku.unbind();
+            busy = false;
+            report(this, ResultLine.of("ended", true).put("reason", why).put("method", usedMethod)
+                    .put("device", addr).put("held_ms", heldMs).put("sco_on", audio.isBluetoothScoOn()));
+            notifications.notify(NOTIF_RESULT, notification(getString(R.string.notif_stopped), why, false, false));
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+        };
+        if (link == null) {
+            done.run();
+            return;
+        }
+        // Release explicitly (restores the previous active device), then unbind.
+        worker.execute(() -> {
+            try {
+                Log.i(TAG, "release on end: " + link.stop(addr));
+            } catch (Exception e) {
+                Log.w(TAG, "release on end failed: " + e);
+            }
+            handler.post(done);
+        });
+    }
+
+    private void clearSession() {
+        active = false;
+        method = null;
+        device = null;
+    }
+
+    // ---------------------------------------------------------------- status
+
+    private void doStatus() {
+        final boolean held = active;
+        ResultLine r = ResultLine.of("status", true)
+                .put("active", active)
+                .put("method", method)
+                .put("device", device == null ? null : device.getAddress())
+                .put("name", nameOf(device))
+                .put("held_ms", active ? SystemClock.elapsedRealtime() - startedAt : null)
+                .put("shizuku_binder", ShizukuLink.binderReady())
+                .put("shizuku_bound", shizuku.isBound())
+                .put("sco_on", audio.isBluetoothScoOn())
+                .put("audio_mode", audio.getMode());
+        AudioDeviceInfo comm = audio.getCommunicationDevice();
+        r.put("comm_device", comm == null ? null : deviceTypeName(comm.getType()));
+        if (shizuku.isBound()) {
+            final IBridgeLink link = shizuku.link();
+            worker.execute(() -> {
+                String s;
+                try {
+                    s = link.status();
+                } catch (Exception e) {
+                    s = null;
+                }
+                final ResultLine svc = s == null ? null : ResultLine.parse(s);
+                handler.post(() -> {
+                    if (svc != null) {
+                        r.put("service_held", svc.get("held")).put("active_device", svc.get("active_device"))
+                                .put("active_audio", svc.get("active_audio")).put("hfp_devices", svc.get("hfp_devices"));
+                    }
+                    publishStatus(r, held);
+                });
+            });
+        } else {
+            publishStatus(r, held);
+        }
+    }
+
+    private void publishStatus(ResultLine r, boolean keepRunning) {
+        notifications.notify(NOTIF_RESULT, notification(getString(R.string.notif_status), r.toString(), false, false));
+        finishCommand(r, keepRunning);
+        if (keepRunning) {
+            updateForeground(getString(R.string.notif_active, nameOf(device)),
+                    getString(R.string.notif_active_text, method), true);
+        }
+    }
+
+    // ---------------------------------------------------------------- timers
+
+    private void startTimers() {
+        stopTimers();
         watchdog = new Runnable() {
             @Override
             public void run() {
@@ -309,287 +422,30 @@ public class BridgeService extends Service {
                     watchdog = null;
                     endSession("sco_closed");
                 } else {
-                    handler.postDelayed(this, 1000);
+                    handler.postDelayed(this, WATCHDOG_MS);
                 }
             }
         };
-        handler.postDelayed(watchdog, 1000);
+        handler.postDelayed(watchdog, WATCHDOG_MS);
+        maxHold = () -> {
+            maxHold = null;
+            endSession("max_hold_reached");
+        };
+        handler.postDelayed(maxHold, MAX_HOLD_MS);
     }
 
-    private void stopWatchdog() {
+    private void stopTimers() {
         if (watchdog != null) {
             handler.removeCallbacks(watchdog);
             watchdog = null;
         }
-    }
-
-    /** The unprivileged, in-app methods (work only for headsets that accept voice recognition). */
-    private void startInApp(BridgeRequest req, long t0) {
-        withHeadset("start", () -> {
-            List<BluetoothDevice> connected = headset.getConnectedDevices();
-            BluetoothDevice target = req.address != null
-                    ? DeviceChooser.byAddress(connected, BluetoothDevice::getAddress, req.address)
-                    : DeviceChooser.pick(connected, this::nameOf);
-            if (target == null) {
-                fail("start", req.address != null ? "device_not_hfp_connected" : "no_connected_hfp_device",
-                        ResultLine.of("start", false).put("address", req.address).put("hfp_devices", describe(connected)));
-                return;
-            }
-            device = target;
-            updateForeground(getString(R.string.notif_connecting, nameOf(target)), null, false);
-            boolean vr = headset.startVoiceRecognition(target);
-            Log.i(TAG, "startVoiceRecognition(" + target.getAddress() + ") -> " + vr);
-            if (vr) {
-                method = METHOD_VOICE_RECOGNITION;
-                waitFor(req.timeoutMs, this::isScoUp, () -> succeed(t0), () -> {
-                    attempts.add(METHOD_VOICE_RECOGNITION + ":timeout");
-                    headset.stopVoiceRecognition(device);
-                    fallbackCommDevice(req, t0);
-                });
-            } else {
-                attempts.add(METHOD_VOICE_RECOGNITION + ":refused");
-                fallbackCommDevice(req, t0);
-            }
-        });
-    }
-
-    private void fallbackCommDevice(BridgeRequest req, long t0) {
-        AudioDeviceInfo sco = findScoDevice(device.getAddress());
-        if (sco == null) {
-            attempts.add(METHOD_COMM_DEVICE + ":no_sco_device");
-            fallbackLegacySco(req, t0);
-            return;
+        if (maxHold != null) {
+            handler.removeCallbacks(maxHold);
+            maxHold = null;
         }
-        boolean ok = audio.setCommunicationDevice(sco);
-        Log.i(TAG, "setCommunicationDevice(" + sco.getAddress() + ") -> " + ok);
-        if (!ok) {
-            attempts.add(METHOD_COMM_DEVICE + ":refused");
-            fallbackLegacySco(req, t0);
-            return;
-        }
-        method = METHOD_COMM_DEVICE;
-        waitFor(req.timeoutMs, this::isScoUp, () -> succeed(t0), () -> {
-            attempts.add(METHOD_COMM_DEVICE + ":timeout");
-            audio.clearCommunicationDevice();
-            fallbackLegacySco(req, t0);
-        });
-    }
-
-    @SuppressWarnings("deprecation")
-    private void fallbackLegacySco(BridgeRequest req, long t0) {
-        method = METHOD_LEGACY_SCO;
-        audio.startBluetoothSco();
-        audio.setBluetoothScoOn(true);
-        Log.i(TAG, "startBluetoothSco() requested");
-        waitFor(req.timeoutMs, this::isScoUp, () -> succeed(t0), () -> {
-            attempts.add(METHOD_LEGACY_SCO + ":timeout");
-            audio.stopBluetoothSco();
-            audio.setBluetoothScoOn(false);
-            method = null;
-            fail("start", "sco_timeout", ResultLine.of("start", false)
-                    .put("device", device.getAddress())
-                    .put("name", nameOf(device))
-                    .put("attempts", String.join(",", attempts))
-                    .put("elapsed_ms", SystemClock.elapsedRealtime() - t0));
-        });
-    }
-
-    private void succeed(long t0) {
-        active = true;
-        AudioDeviceInfo comm = audio.getCommunicationDevice();
-        finishCommand(ResultLine.of("start", true)
-                .put("method", method)
-                .put("device", device.getAddress())
-                .put("name", nameOf(device))
-                .put("audio_connected", true)
-                .put("sco_on", audio.isBluetoothScoOn())
-                .put("comm_device", comm == null ? null : deviceTypeName(comm.getType()))
-                .put("audio_mode", audio.getMode())
-                .put("attempts", attempts.isEmpty() ? null : String.join(",", attempts))
-                .put("elapsed_ms", SystemClock.elapsedRealtime() - t0), true);
-        updateForeground(getString(R.string.notif_active, nameOf(device)),
-                getString(R.string.notif_active_text, method), true);
-    }
-
-    @SuppressWarnings("deprecation")
-    private void doStop(BridgeRequest req) {
-        final long t0 = SystemClock.elapsedRealtime();
-        if (privileged && shizuku.isBound()) {
-            stopWatchdog();
-            final IBridgeLink link = shizuku.link();
-            final String usedMethod = method;
-            worker.execute(() -> {
-                String s;
-                try {
-                    s = link.stop(req.address);
-                } catch (Exception e) {
-                    s = ResultLine.of("stop", false).put("reason", "binder:" + e.getClass().getSimpleName()).toString();
-                }
-                final ResultLine r = ResultLine.parse(s);
-                handler.post(() -> {
-                    shizuku.unbind();
-                    active = false;
-                    privileged = false;
-                    method = null;
-                    device = null;
-                    finishCommand(ResultLine.of("stop", r.ok())
-                            .put("method", usedMethod)
-                            .put("device", r.get("device"))
-                            .put("name", r.get("name"))
-                            .put("audio_connected", r.get("audio_connected"))
-                            .put("restored_active", r.get("restored_active"))
-                            .put("reason", r.get("reason"))
-                            .put("sco_on", audio.isBluetoothScoOn())
-                            .put("elapsed_ms", SystemClock.elapsedRealtime() - t0), false);
-                    notifications.notify(NOTIF_RESULT, notification(getString(R.string.notif_stopped),
-                            r.get("name"), false, false));
-                });
-            });
-            return;
-        }
-        withHeadset("stop", () -> {
-            List<BluetoothDevice> connected = headset.getConnectedDevices();
-            List<BluetoothDevice> targets = new ArrayList<>();
-            if (device != null) {
-                targets.add(device);
-            } else if (req.address != null) {
-                BluetoothDevice d = DeviceChooser.byAddress(connected, BluetoothDevice::getAddress, req.address);
-                if (d != null) targets.add(d);
-            } else {
-                targets.addAll(connected);
-            }
-            for (BluetoothDevice d : targets) {
-                boolean r = headset.stopVoiceRecognition(d);
-                Log.i(TAG, "stopVoiceRecognition(" + d.getAddress() + ") -> " + r);
-            }
-            if (METHOD_COMM_DEVICE.equals(method)) audio.clearCommunicationDevice();
-            if (METHOD_LEGACY_SCO.equals(method)) {
-                audio.stopBluetoothSco();
-                audio.setBluetoothScoOn(false);
-            }
-            final BluetoothDevice watched = targets.isEmpty() ? null : targets.get(0);
-            final String usedMethod = method;
-            Runnable done = () -> {
-                boolean stillUp = watched != null && headset != null && headset.isAudioConnected(watched);
-                active = false;
-                method = null;
-                device = null;
-                finishCommand(ResultLine.of("stop", !stillUp)
-                        .put("method", usedMethod)
-                        .put("device", watched == null ? null : watched.getAddress())
-                        .put("name", watched == null ? null : nameOf(watched))
-                        .put("audio_connected", stillUp)
-                        .put("sco_on", audio.isBluetoothScoOn())
-                        .put("elapsed_ms", SystemClock.elapsedRealtime() - t0), false);
-                notifications.notify(NOTIF_RESULT, notification(getString(R.string.notif_stopped),
-                        watched == null ? null : nameOf(watched), false, false));
-            };
-            waitFor(STOP_WAIT_MS, () -> watched == null || headset == null || !headset.isAudioConnected(watched), done, done);
-        });
-    }
-
-    private void doStatus(BridgeRequest req) {
-        withHeadset("status", () -> {
-            List<BluetoothDevice> connected = headset.getConnectedDevices();
-            AudioDeviceInfo comm = audio.getCommunicationDevice();
-            ResultLine r = ResultLine.of("status", true)
-                    .put("active", active)
-                    .put("method", method)
-                    .put("privileged", privileged)
-                    .put("shizuku_binder", ShizukuLink.binderReady())
-                    .put("shizuku_bound", shizuku.isBound())
-                    .put("device", device == null ? null : device.getAddress())
-                    .put("hfp_devices", describe(connected))
-                    .put("sco_on", audio.isBluetoothScoOn())
-                    .put("comm_device", comm == null ? null : deviceTypeName(comm.getType()))
-                    .put("audio_mode", audio.getMode());
-            notifications.notify(NOTIF_RESULT, notification(getString(R.string.notif_status), r.toString(), false, false));
-            finishCommand(r, active);
-            if (active) {
-                updateForeground(getString(R.string.notif_active, nameOf(device)),
-                        getString(R.string.notif_active_text, method), true);
-            }
-        });
     }
 
     // ---------------------------------------------------------------- helpers
-
-    /** Runs {@code body} once the headset profile proxy is available. */
-    private void withHeadset(String action, Runnable body) {
-        if (headset != null) {
-            body.run();
-            return;
-        }
-        onProxy = body;
-        boolean ok = adapter.getProfileProxy(this, proxyListener, BluetoothProfile.HEADSET);
-        if (!ok) {
-            onProxy = null;
-            fail(action, "no_headset_profile", null);
-        }
-    }
-
-    private interface Check { boolean test(); }
-
-    /** Polls {@code check} every POLL_MS until true (onOk) or until the timeout (onTimeout). */
-    private void waitFor(long timeoutMs, Check check, Runnable onOk, Runnable onTimeout) {
-        final long deadline = SystemClock.elapsedRealtime() + timeoutMs;
-        pending = new Runnable() {
-            @Override
-            public void run() {
-                if (pending != this) return;
-                if (check.test()) {
-                    pending = null;
-                    onOk.run();
-                } else if (SystemClock.elapsedRealtime() >= deadline) {
-                    pending = null;
-                    onTimeout.run();
-                } else {
-                    handler.postDelayed(this, POLL_MS);
-                }
-            }
-        };
-        handler.postDelayed(pending, POLL_MS);
-    }
-
-    private void cancelPending() {
-        if (pending != null) {
-            handler.removeCallbacks(pending);
-            pending = null;
-        }
-    }
-
-    private boolean isScoUp() {
-        return headset != null && device != null && headset.isAudioConnected(device);
-    }
-
-    private AudioDeviceInfo findScoDevice(String address) {
-        AudioDeviceInfo any = null;
-        for (AudioDeviceInfo info : audio.getAvailableCommunicationDevices()) {
-            if (info.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_SCO) continue;
-            if (address.equalsIgnoreCase(info.getAddress())) return info;
-            if (any == null) any = info;
-        }
-        return any;
-    }
-
-    /** Ends an active session from outside (headset closed SCO or disconnected). */
-    private void endSession(String why) {
-        Log.i(TAG, "EVENT " + why + " device=" + (device == null ? "null" : device.getAddress()));
-        cancelPending();
-        stopWatchdog();
-        shizuku.unbind();
-        notifications.notify(NOTIF_RESULT, notification(getString(R.string.notif_stopped), why, false, false));
-        if (METHOD_COMM_DEVICE.equals(method)) audio.clearCommunicationDevice();
-        report(this, ResultLine.of("ended", true).put("reason", why).put("method", method)
-                .put("device", device == null ? null : device.getAddress()));
-        active = false;
-        privileged = false;
-        method = null;
-        device = null;
-        closeProxy();
-        stopForeground(STOP_FOREGROUND_REMOVE);
-        stopSelf();
-    }
 
     private void fail(String action, String reason, ResultLine detail) {
         ResultLine r = detail != null ? detail : ResultLine.of(action, false);
@@ -598,9 +454,6 @@ public class BridgeService extends Service {
         notifications.notify(NOTIF_RESULT, notification(getString(R.string.notif_failed), reason, false, false));
         if (!active) {
             shizuku.unbind();
-            method = null;
-            device = null;
-            closeProxy();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
         }
@@ -610,16 +463,8 @@ public class BridgeService extends Service {
     private void finishCommand(ResultLine result, boolean keepRunning) {
         report(this, result);
         if (!keepRunning) {
-            closeProxy();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
-        }
-    }
-
-    private void closeProxy() {
-        if (headset != null && adapter != null) {
-            adapter.closeProfileProxy(BluetoothProfile.HEADSET, headset);
-            headset = null;
         }
     }
 
@@ -631,16 +476,6 @@ public class BridgeService extends Service {
         } catch (SecurityException e) {
             return d.getAddress();
         }
-    }
-
-    private String describe(List<BluetoothDevice> devices) {
-        StringBuilder sb = new StringBuilder();
-        for (BluetoothDevice d : devices) {
-            if (sb.length() > 0) sb.append(";");
-            sb.append(d.getAddress()).append("|").append(nameOf(d)).append("|")
-                    .append(headset != null && headset.isAudioConnected(d) ? "audio" : "idle");
-        }
-        return sb.length() == 0 ? "none" : sb.toString();
     }
 
     private void updateForeground(String title, String text, boolean withStop) {

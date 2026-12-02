@@ -2,6 +2,18 @@
 
 Version rule: `v1.xx.yy`, `xx` = pull-request number, `yy` = commit number within that pull request.
 
+## v1.01.05
+- Fail fast: `start` needs the Shizuku path; without the Shizuku server or permission it ends at
+  once with `reason=shizuku_not_running` / `shizuku_permission_denied` (the in-app
+  `startVoiceRecognition` / `setCommunicationDevice` / `startBluetoothSco` fallback is gone, it
+  never worked for a watch that is not the active device).
+- Safety: the session ends by itself after 20 minutes (`reason=max_hold_reached`), when the watch
+  closes SCO, disconnects HFP, or its ACL link is lost (`acl_lost`); the user service died is also
+  handled. Each end releases the link explicitly (previous active device restored), writes an
+  `ended` RESULT line and stops the foreground service. All transitions are logged.
+- Hebrew notification texts (persistent notification "ChatGPT מהשעון פעיל" while the link is held).
+- `status` adds `held_ms`, `service_held`, `active_device`, `active_audio` from the user service.
+
 ## v1.01.04
 - Privileged path without any Touchless change: `start` now binds a **Shizuku user service**
   (`BridgeLinkService`), a process Shizuku runs under the shell identity (uid 2000, which holds
