@@ -70,6 +70,7 @@ final class ShellContext extends ContextWrapper {
     }
 
     /** Give the ActivityThread a ConfigurationController holding a default Configuration. */
+    @android.annotation.SuppressLint("BlockedPrivateApi") // runs in app_process as shell, where hidden-API limits do not apply
     private static void fillConfigurationController(Class<?> atClass, Object activityThread) {
         try {
             Class<?> ccClass = Class.forName("android.app.ConfigurationController");

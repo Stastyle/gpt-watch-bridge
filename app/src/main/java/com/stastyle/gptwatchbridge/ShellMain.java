@@ -142,13 +142,22 @@ public final class ShellMain {
         } else {
             steps.append("already_active");
         }
-        // Open SCO as a virtual voice call (AudioService then sees an external SCO link); fall back
-        // to connectAudio() on the active device. Methods return boolean or an int status code.
+        // HeadsetService accepts SCO only while a call, voice recognition or a virtual call is in
+        // progress (plain connectAudio() with nothing in progress returns 1119 ERROR_CALL_ACTIVE), so
+        // a virtual voice call is started first. If its SCO does not stay up (the watch may drop it
+        // and the stack then clears the active device), the active device is re-asserted and
+        // connectAudio() is tried while the virtual call is still marked as started. Methods return
+        // boolean or an int status code (0 = SUCCESS). Either way AudioService sees an external SCO.
         String method = "virtual_voice_call";
         boolean vc = invokeOk(headset, "startScoUsingVirtualVoiceCall", new Class<?>[0]);
         steps.append(",virtual_call:").append(vc);
         boolean up = vc && waitFor(timeoutMs, () -> headset.isAudioConnected(device));
         if (!up) {
+            if (!device.equals(getActiveDevice())) {
+                boolean reset = invokeOk(headset, "setActiveDevice", new Class<?>[]{BluetoothDevice.class}, device);
+                steps.append(",set_active_again:").append(reset);
+                waitFor(2000, () -> device.equals(getActiveDevice()));
+            }
             boolean ca = invokeOk(headset, "connectAudio", new Class<?>[0]);
             steps.append(",connect_audio:").append(ca);
             if (ca) method = "connect_audio";
