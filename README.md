@@ -49,11 +49,12 @@ CLASSPATH=$CP app_process /system/bin com.stastyle.gptwatchbridge.ShellMain stop
 ## Driving it from Touchless (Shizuku)
 
 ```sh
-# open the voice link to the watch (address optional: without it the first HFP device whose name contains "Watch" is used)
+# open the voice link to the watch, then open ChatGPT voice (KEYCODE_ASSIST) once the link is confirmed
+# (address optional: without it the first HFP device whose name contains "Watch" is used)
 am start -n com.stastyle.gptwatchbridge/.BridgeActivity --es action start --es address AA:BB:CC:DD:EE:FF
 
-# then start the assistant; it now talks through the watch
-input keyevent 219
+# link only, nothing on screen (tests)
+am start -n com.stastyle.gptwatchbridge/.BridgeActivity --es action start --es address AA:BB:CC:DD:EE:FF --ez open_chatgpt false
 
 # close the link
 am start -n com.stastyle.gptwatchbridge/.BridgeActivity --es action stop
@@ -62,7 +63,11 @@ am start -n com.stastyle.gptwatchbridge/.BridgeActivity --es action stop
 am start -n com.stastyle.gptwatchbridge/.BridgeActivity --es action status
 ```
 
-Optional extra: `--ei timeout_ms 4000` (per-attempt wait for SCO, 500 to 20000 ms).
+Optional extras: `--ei timeout_ms 4000` (per-attempt wait for SCO, 500 to 20000 ms);
+`--ez open_chatgpt true|false` (inject KEYCODE_ASSIST after the link is confirmed, default true);
+`--ei comm_mode 0|1|2` (0 nothing; 1, the default, keeps the privileged process in
+MODE_IN_COMMUNICATION with a silent voice track while the link is held; 2 also keeps a voice
+recorder open). The RESULT line reports `assist=sent|skipped|failed:...` and `comm=...`.
 
 ### Result
 

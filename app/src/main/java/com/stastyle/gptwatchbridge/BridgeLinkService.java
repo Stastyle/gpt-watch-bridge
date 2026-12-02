@@ -35,8 +35,13 @@ public final class BridgeLinkService extends IBridgeLink.Stub {
     }
 
     @Override
-    public String start(String address, int timeoutMs) {
-        return guard("start", () -> link.start(address, timeoutMs));
+    public String start(String address, int timeoutMs, int commMode) {
+        return guard("start", () -> link.start(address, timeoutMs, commMode));
+    }
+
+    @Override
+    public String assist() {
+        return guard("assist", link::assist);
     }
 
     @Override

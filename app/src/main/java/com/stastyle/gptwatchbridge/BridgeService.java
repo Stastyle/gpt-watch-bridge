@@ -136,7 +136,11 @@ public class BridgeService extends Service {
                     intent == null ? null : intent.getStringExtra(BridgeRequest.EXTRA_ACTION),
                     intent == null ? null : intent.getStringExtra(BridgeRequest.EXTRA_ADDRESS),
                     intent == null ? null : String.valueOf(intent.getIntExtra(BridgeRequest.EXTRA_TIMEOUT_MS,
-                            BridgeRequest.DEFAULT_TIMEOUT_MS)));
+                            BridgeRequest.DEFAULT_TIMEOUT_MS)),
+                    intent == null ? null : String.valueOf(intent.getIntExtra(BridgeRequest.EXTRA_COMM_MODE,
+                            BridgeRequest.DEFAULT_COMM_MODE)),
+                    intent == null ? null : String.valueOf(intent.getBooleanExtra(BridgeRequest.EXTRA_OPEN_CHATGPT,
+                            BridgeRequest.DEFAULT_OPEN_CHATGPT)));
         } catch (IllegalArgumentException e) {
             report(this, ResultLine.of("invalid", false).put("reason", e.getMessage()));
             if (!active) stopSelf();
@@ -151,7 +155,8 @@ public class BridgeService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        Log.i(TAG, "command action=" + req.actionName() + " address=" + req.address + " timeout_ms=" + req.timeoutMs);
+        Log.i(TAG, "command action=" + req.actionName() + " address=" + req.address + " timeout_ms=" + req.timeoutMs
+                + " comm_mode=" + req.commMode + " open_chatgpt=" + req.openChatgpt);
         if (adapter == null || !adapter.isEnabled()) {
             fail(req.actionName(), "bluetooth_off", null);
             return START_NOT_STICKY;
@@ -224,11 +229,21 @@ public class BridgeService extends Service {
         worker.execute(() -> {
             String s;
             try {
-                s = link.start(req.address, req.timeoutMs);
+                s = link.start(req.address, req.timeoutMs, req.commMode);
             } catch (Exception e) {
                 s = ResultLine.of("start", false).put("reason", "binder:" + e.getClass().getSimpleName()).toString();
             }
             final ResultLine r = ResultLine.parse(s);
+            // Link up: open the assistant (ChatGPT voice) from the shell identity, unless told not to.
+            ResultLine assistResult = null;
+            if (r.ok() && req.openChatgpt) {
+                try {
+                    assistResult = ResultLine.parse(link.assist());
+                } catch (Exception e) {
+                    assistResult = ResultLine.of("assist", false).put("reason", "binder:" + e.getClass().getSimpleName());
+                }
+            }
+            final ResultLine assist = assistResult;
             handler.post(() -> {
                 if (!r.ok()) {
                     startFailed(r.get("reason"), r, t0);
@@ -251,6 +266,8 @@ public class BridgeService extends Service {
                         .put("comm_device", comm == null ? null : deviceTypeName(comm.getType()))
                         .put("audio_mode", audio.getMode())
                         .put("steps", r.get("steps"))
+                        .put("comm", r.get("comm"))
+                        .put("assist", assist == null ? "skipped" : (assist.ok() ? "sent" : "failed:" + assist.get("reason")))
                         .put("previous_active", r.get("previous_active"))
                         .put("service_pid", r.get("pid"))
                         .put("max_hold_ms", MAX_HOLD_MS)
@@ -268,7 +285,7 @@ public class BridgeService extends Service {
         ResultLine r = ResultLine.of("start", false).put("reason", reason);
         if (detail != null) {
             r.put("device", detail.get("device")).put("name", detail.get("name"))
-                    .put("steps", detail.get("steps")).put("error", detail.get("error"));
+                    .put("steps", detail.get("steps")).put("comm", detail.get("comm")).put("error", detail.get("error"));
         }
         r.put("elapsed_ms", SystemClock.elapsedRealtime() - t0);
         fail("start", reason, r);

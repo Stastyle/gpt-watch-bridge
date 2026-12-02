@@ -62,4 +62,17 @@ public class BridgeRequestTest {
         assertEquals("start", BridgeRequest.parse("START", null, null).actionName());
         assertEquals("status", BridgeRequest.parse(null, null, null).actionName());
     }
+
+    @Test
+    public void optionsDefaultAndParse() {
+        BridgeRequest d = BridgeRequest.parse("start", null, null);
+        assertEquals(BridgeRequest.COMM_MODE_TRACK, d.commMode);
+        assertEquals(true, d.openChatgpt);
+        BridgeRequest r = BridgeRequest.parse("start", null, null, "2", "false");
+        assertEquals(2, r.commMode);
+        assertEquals(false, r.openChatgpt);
+        assertEquals(0, BridgeRequest.parse("start", null, null, "0", "TRUE").commMode);
+        assertThrows(IllegalArgumentException.class, () -> BridgeRequest.parse("start", null, null, "3", null));
+        assertThrows(IllegalArgumentException.class, () -> BridgeRequest.parse("start", null, null, null, "maybe"));
+    }
 }

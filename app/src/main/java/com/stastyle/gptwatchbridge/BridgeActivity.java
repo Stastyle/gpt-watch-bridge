@@ -15,7 +15,7 @@ import java.util.List;
  * Invisible entry point. Parses the extras, makes sure the Bluetooth permission is granted,
  * hands the request to {@link BridgeService} and finishes at once.
  * <pre>
- * am start -n com.stastyle.gptwatchbridge/.BridgeActivity --es action start --es address AA:BB:CC:DD:EE:FF
+ * am start -n com.stastyle.gptwatchbridge/.BridgeActivity --es action start --es address AA:BB:CC:DD:EE:FF [--ez open_chatgpt false] [--ei comm_mode 1]
  * am start -n com.stastyle.gptwatchbridge/.BridgeActivity --es action stop
  * am start -n com.stastyle.gptwatchbridge/.BridgeActivity --es action status
  * </pre>
@@ -35,7 +35,9 @@ public class BridgeActivity extends Activity {
             request = BridgeRequest.parse(
                     str(extras, BridgeRequest.EXTRA_ACTION),
                     str(extras, BridgeRequest.EXTRA_ADDRESS),
-                    str(extras, BridgeRequest.EXTRA_TIMEOUT_MS));
+                    str(extras, BridgeRequest.EXTRA_TIMEOUT_MS),
+                    str(extras, BridgeRequest.EXTRA_COMM_MODE),
+                    str(extras, BridgeRequest.EXTRA_OPEN_CHATGPT));
         } catch (IllegalArgumentException e) {
             BridgeService.report(this, ResultLine.of("invalid", false).put("reason", e.getMessage()));
             Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
@@ -90,6 +92,8 @@ public class BridgeActivity extends Activity {
         svc.putExtra(BridgeRequest.EXTRA_ACTION, request.actionName());
         if (request.address != null) svc.putExtra(BridgeRequest.EXTRA_ADDRESS, request.address);
         svc.putExtra(BridgeRequest.EXTRA_TIMEOUT_MS, request.timeoutMs);
+        svc.putExtra(BridgeRequest.EXTRA_COMM_MODE, request.commMode);
+        svc.putExtra(BridgeRequest.EXTRA_OPEN_CHATGPT, request.openChatgpt);
         startForegroundService(svc);
         finish();
     }

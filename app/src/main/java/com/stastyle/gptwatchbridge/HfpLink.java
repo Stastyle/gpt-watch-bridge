@@ -31,6 +31,7 @@ final class HfpLink {
     private static final long STABLE_MS = 1500;
 
     private final Context ctx;
+    private final VoiceSession voiceSession;
     private BluetoothAdapter adapter;
     private BluetoothHeadset headset;
 
@@ -40,6 +41,25 @@ final class HfpLink {
 
     HfpLink(Context ctx) {
         this.ctx = ctx;
+        this.voiceSession = new VoiceSession(ctx);
+    }
+
+    /** Injects KEYCODE_ASSIST through the shell's input command (this process runs as shell). */
+    ResultLine assist() {
+        final long t0 = SystemClock.elapsedRealtime();
+        try {
+            Process p = new ProcessBuilder("input", "keyevent", "219").redirectErrorStream(true).start();
+            byte[] out = new byte[512];
+            int n = p.getInputStream().read(out);
+            int rc = p.waitFor();
+            String text = n > 0 ? new String(out, 0, n, java.nio.charset.StandardCharsets.UTF_8).trim() : null;
+            Log.i(TAG, "input keyevent 219 -> rc=" + rc + (text == null ? "" : " " + text));
+            return ResultLine.of("assist", rc == 0).put("rc", rc).put("output", text)
+                    .put("elapsed_ms", SystemClock.elapsedRealtime() - t0);
+        } catch (Exception e) {
+            Log.w(TAG, "input keyevent failed: " + e);
+            return ResultLine.of("assist", false).put("reason", "exception").put("error", e.toString());
+        }
     }
 
     /** Connects to the adapter and the headset profile; returns a failure line or null when ready. */
@@ -89,6 +109,16 @@ final class HfpLink {
      * this object (see {@link #isHeld()}) until {@link #release()}.
      */
     synchronized ResultLine start(String address, int timeoutMs) throws Exception {
+        return start(address, timeoutMs, BridgeRequest.COMM_MODE_NONE);
+    }
+
+    /**
+     * @param commMode 0: nothing; 1: put this process in MODE_IN_COMMUNICATION and play a silent
+     *                 VOICE_COMMUNICATION track while the link is held; 2: also keep a
+     *                 VOICE_COMMUNICATION recorder open. Tests the theory that the stack (or the
+     *                 watch) tears HFP audio down when no app is in a voice session.
+     */
+    synchronized ResultLine start(String address, int timeoutMs, int commMode) throws Exception {
         final long t0 = SystemClock.elapsedRealtime();
         ResultLine notReady = open("start");
         if (notReady != null) return notReady;
@@ -106,12 +136,15 @@ final class HfpLink {
                     .put("reason", address != null ? "device_not_hfp_connected" : "no_connected_hfp_device")
                     .put("address", address).put("hfp_devices", describe(connected));
         }
+        // Optional voice session in this process (see commMode), begun before the link is opened.
+        String comm = commMode == BridgeRequest.COMM_MODE_NONE ? null : voiceSession.begin(commMode);
         BluetoothDevice before = getActiveDevice();
         StringBuilder steps = new StringBuilder();
         if (!device.equals(before)) {
             boolean set = invokeOk(headset, "setActiveDevice", new Class<?>[]{BluetoothDevice.class}, device);
             steps.append("set_active:").append(set);
             if (!set) {
+                voiceSession.end();
                 return ResultLine.of("start", false).put("reason", "set_active_device_refused")
                         .put("device", device.getAddress()).put("name", nameOf(device)).put("steps", steps);
             }
@@ -178,8 +211,10 @@ final class HfpLink {
             if (!device.equals(before)) {
                 invokeOk(headset, "setActiveDevice", new Class<?>[]{BluetoothDevice.class}, before);
             }
+            voiceSession.end();
             return ResultLine.of("start", false).put("reason", reason)
                     .put("device", device.getAddress()).put("name", nameOf(device))
+                    .put("comm", comm)
                     .put("steps", steps).put("elapsed_ms", SystemClock.elapsedRealtime() - t0);
         }
         held = device;
@@ -191,6 +226,7 @@ final class HfpLink {
                 .put("name", nameOf(device))
                 .put("audio_connected", true)
                 .put("held", true)
+                .put("comm", comm)
                 .put("pid", android.os.Process.myPid())
                 .put("previous_active", previousActive())
                 .put("steps", steps)
@@ -217,6 +253,7 @@ final class HfpLink {
         } catch (Throwable t) {
             Log.w(TAG, "release failed: " + t);
         }
+        voiceSession.end();
         Log.i(TAG, "released (method=" + used + ")");
     }
 

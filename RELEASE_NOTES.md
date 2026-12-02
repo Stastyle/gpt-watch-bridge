@@ -2,6 +2,18 @@
 
 Version rule: `v1.xx.yy`, `xx` = pull-request number, `yy` = commit number within that pull request.
 
+## v1.01.06
+- `start` is now the whole sequence: link up and confirmed, then KEYCODE_ASSIST (ChatGPT voice) is
+  injected by the privileged process itself, so the automation needs no fixed wait. New optional
+  extras: `--ez open_chatgpt false` (link only, nothing on screen; default true) and
+  `--ei comm_mode 0|1|2` (default 1).
+- `comm_mode`: the privileged process puts itself in MODE_IN_COMMUNICATION and plays a silent
+  VOICE_COMMUNICATION track (2: also keeps a VOICE_COMMUNICATION recorder) while the link is held.
+  Tests the observation that the link to the watch held only while a voice app was in a
+  communication session (ChatGPT voice was open during the 00:41-00:48 successes). The RESULT line
+  reports `comm=mode:ok,track:ok[,record:...]` and `assist=sent|skipped|failed:...`.
+- Command-line helper takes the same `comm_mode` as a fourth argument.
+
 ## v1.01.05
 - Fail fast: `start` needs the Shizuku path; without the Shizuku server or permission it ends at
   once with `reason=shizuku_not_running` / `shizuku_permission_denied` (the in-app

@@ -17,7 +17,7 @@ import java.util.Locale;
  * user service ({@link BridgeLinkService}) driven by {@link BridgeService}.
  * <pre>
  * CP=$(pm path com.stastyle.gptwatchbridge | head -1 | cut -d: -f2)
- * CLASSPATH=$CP app_process /system/bin com.stastyle.gptwatchbridge.ShellMain start AA:BB:CC:DD:EE:FF [timeout_ms]
+ * CLASSPATH=$CP app_process /system/bin com.stastyle.gptwatchbridge.ShellMain start AA:BB:CC:DD:EE:FF [timeout_ms] [comm_mode 0|1|2]
  * CLASSPATH=$CP app_process /system/bin com.stastyle.gptwatchbridge.ShellMain stop
  * CLASSPATH=$CP app_process /system/bin com.stastyle.gptwatchbridge.ShellMain status
  * </pre>
@@ -36,21 +36,25 @@ public final class ShellMain {
     private final String command;
     private final String address;
     private final int timeoutMs;
+    private final int commMode;
 
-    private ShellMain(HfpLink link, String command, String address, int timeoutMs) {
+    private ShellMain(HfpLink link, String command, String address, int timeoutMs, int commMode) {
         this.link = link;
         this.command = command;
         this.address = address;
         this.timeoutMs = timeoutMs;
+        this.commMode = commMode;
     }
 
     public static void main(String[] args) {
         final String command = args.length > 0 ? args[0].toLowerCase(Locale.ROOT) : "status";
         final String address;
         final int timeout;
+        final int commMode;
         try {
             address = args.length > 1 ? BridgeRequest.normalizeAddress(args[1]) : null;
             timeout = args.length > 2 ? Integer.parseInt(args[2]) : BridgeRequest.DEFAULT_TIMEOUT_MS;
+            commMode = args.length > 3 ? Integer.parseInt(args[3]) : BridgeRequest.COMM_MODE_NONE;
         } catch (IllegalArgumentException e) {
             emit(ResultLine.of(command, false).put("reason", "bad_arguments").put("error", e.getMessage()));
             System.exit(1);
@@ -67,7 +71,7 @@ public final class ShellMain {
             System.exit(2);
             return;
         }
-        final ShellMain main = new ShellMain(new HfpLink(ctx), command, address, timeout);
+        final ShellMain main = new ShellMain(new HfpLink(ctx), command, address, timeout, commMode);
         new Thread(() -> {
             int rc;
             try {
@@ -95,7 +99,7 @@ public final class ShellMain {
     // ---------------------------------------------------------------- commands
 
     private int start() throws Exception {
-        ResultLine r = link.start(address, timeoutMs);
+        ResultLine r = link.start(address, timeoutMs, commMode);
         if (!r.ok()) return fail(r);
         saveState(link.previousActive());
         // SCO stays up only while this process lives, so hold it until stop kills us or SCO drops.
